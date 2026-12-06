@@ -26,6 +26,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "power_manager.h"
+#include "friday_face.h"
 
 #define TAG "Spotpear_ESP32_S3_1_28_BOX"
 
@@ -127,7 +128,35 @@ public:
         // 由于屏幕是圆的，所以状态栏需要增加左右内边距
         lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES * 0.33, 0);
         lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES * 0.33, 0);
+
+        // FRIDAY: her face is drawn live in code (friday_face.h); the GIF/emoji box stays hidden.
+        lv_label_set_text(emoji_label_, "");
+        lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        face_.Create(container_);
     }
+
+    virtual bool SetEmotion(const char* emotion) override {
+        if (!face_.created()) {
+            return false;
+        }
+        DisplayLockGuard lock(this);
+        face_.SetMood(emotion);
+        return true;
+    }
+
+    virtual void SetStatus(const char* status) override {
+        SpiLcdDisplay::SetStatus(status);
+        if (!face_.created() || status == nullptr) {
+            return;
+        }
+        // Idle = "Standby" and then the clock ("10:21") in the status bar, so ask the app, not the text.
+        bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        DisplayLockGuard lock(this);
+        face_.SetStandby(idle);
+    }
+
+private:
+    friday::FridayFace face_;
 };
 
 
