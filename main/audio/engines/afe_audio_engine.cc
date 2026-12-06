@@ -1,6 +1,7 @@
 #include "afe_audio_engine.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -246,6 +247,12 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
                                ? "WakeNet"
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
+    if (wake_detector_ == WakeDetector::kWakeNet && afe_iface_->set_wakenet_threshold != nullptr) {
+        // FRIDAY: accept "Jarvis" a bit more easily (model default ~0.63); her server's wake check
+        // sends false wakes back to sleep. Valid range 0.4-0.9999.
+        int ok = afe_iface_->set_wakenet_threshold(afe_data_, 1, kFridayWakeThreshold);
+        ESP_LOGI(TAG, "Wake threshold set to %.2f (%s)", kFridayWakeThreshold, ok == 1 ? "ok" : "failed");
+    }
     ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
@@ -256,6 +263,18 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 }
 
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
+    DiagReport();
+    if (!data.empty()) {
+        // loudest piece of mic audio in this report window, as RMS in dBFS (0 = max, -60 = very quiet)
+        double sum = 0;
+        for (int16_t v : data) {
+            sum += (double)v * v;
+        }
+        float rms_db = 10.0f * log10f((float)(sum / data.size()) / (32768.0f * 32768.0f) + 1e-12f);
+        if (rms_db > diag_max_volume_.load()) {
+            diag_max_volume_.store(rms_db);
+        }
+    }
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if ((bits & kVoiceProcessingEnabled) && !kUseAfeForVoiceProcessing) {
         OutputRawAudio(data);
@@ -273,7 +292,55 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     while (input_buffer_.size() >= chunk_size) {
         afe_iface_->feed(afe_data_, input_buffer_.data());
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
+        diag_fed_++;
     }
+}
+
+// FRIDAY diagnostics (6 Dec): "Jarvis" stops working after a while on 2.6.0. Every 10 s print whether audio still
+// flows in (fed) and out (fetched) of the AFE, its loudest level, and the wake word / active flags.
+void AfeAudioEngine::DiagReport() {
+    int64_t now = esp_timer_get_time();
+    if (now - diag_last_us_ < 10 * 1000 * 1000) {
+        return;
+    }
+    diag_last_us_ = now;
+    EventBits_t bits = xEventGroupGetBits(event_group_);
+    ESP_LOGI(TAG, "DIAG fed=%u fetched=%u mic_max=%.1fdBFS ring_free=%.2f wake_on=%d afe_active=%d dirty=%d reset=%d",
+             (unsigned)diag_fed_.exchange(0), (unsigned)diag_fetched_.exchange(0), diag_max_volume_.exchange(-200.0f),
+             diag_ring_free_.load(), (bits & kWakeWordEnabled) ? 1 : 0, (bits & kAfeActive) ? 1 : 0,
+             afe_control_dirty_.load() ? 1 : 0, reset_pending_.load() ? 1 : 0);
+}
+
+// FRIDAY (6 Dec): after a while WakeNet stops accepting "Jarvis" although audio still flows and the mic works
+// (tap-to-talk is fine). Every kWakeRefreshUs of idle listening, restart WakeNet and clear the AFE buffer, then set
+// our threshold again. Runs in ProcessingTask, which owns the fetch side (like ApplyAfeControls).
+void AfeAudioEngine::MaybeRefreshWakeNet() {
+    if (wake_detector_ != WakeDetector::kWakeNet || afe_data_ == nullptr) {
+        return;
+    }
+    if ((xEventGroupGetBits(event_group_) & kWakeWordEnabled) == 0) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (last_wake_refresh_us_ == 0) {
+        last_wake_refresh_us_ = now;
+        return;
+    }
+    if (now - last_wake_refresh_us_ < kWakeRefreshUs) {
+        return;
+    }
+    last_wake_refresh_us_ = now;
+    afe_iface_->disable_wakenet(afe_data_);
+    {
+        std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+        input_buffer_.clear();
+        afe_iface_->reset_buffer(afe_data_);
+    }
+    afe_iface_->enable_wakenet(afe_data_);
+    if (afe_iface_->set_wakenet_threshold != nullptr) {
+        afe_iface_->set_wakenet_threshold(afe_data_, 1, kFridayWakeThreshold);
+    }
+    ESP_LOGI(TAG, "wake refresh");
 }
 
 void AfeAudioEngine::EnableWakeWordDetection(bool enable) {
@@ -424,7 +491,9 @@ void AfeAudioEngine::ProcessingTask() {
             // WakeNet/AEC toggles are not safe against a concurrent fetch,
             // so they are applied here, in the task that owns the fetch side.
             ApplyAfeControls();
+            last_wake_refresh_us_ = esp_timer_get_time();
         }
+        MaybeRefreshWakeNet();
         const uint32_t generation = control_generation_.load();
         auto* result = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
         if (generation != control_generation_.load() ||
@@ -440,6 +509,9 @@ void AfeAudioEngine::ProcessingTask() {
             }
             continue;
         }
+
+        diag_fetched_++;
+        diag_ring_free_.store(result->ringbuff_free_pct);
 
         EventBits_t bits = xEventGroupGetBits(event_group_);
         if (bits & kWakeWordEnabled) {

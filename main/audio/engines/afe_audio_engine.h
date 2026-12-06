@@ -73,6 +73,15 @@ private:
     std::atomic<bool> device_aec_enabled_{false};
     // Deferred AFE buffer reset, performed by ProcessingTask (see UpdateActiveState)
     std::atomic<bool> reset_pending_{false};
+    // FRIDAY: wake word acceptance threshold (see Initialize) and diagnostics (see DiagReport in the .cc)
+    static constexpr float kFridayWakeThreshold = 0.55f;
+    static constexpr int64_t kWakeRefreshUs = 2LL * 60 * 1000 * 1000;   // restart WakeNet every 2 min idle
+    int64_t last_wake_refresh_us_ = 0;
+    std::atomic<uint32_t> diag_fed_{0};
+    std::atomic<uint32_t> diag_fetched_{0};
+    std::atomic<float> diag_max_volume_{-200.0f};
+    std::atomic<float> diag_ring_free_{0.0f};
+    int64_t diag_last_us_ = 0;
     // Deferred WakeNet/AEC toggles, applied by ProcessingTask (see ApplyAfeControls)
     std::atomic<bool> afe_control_dirty_{false};
     // Deferred output_buffer_ clear, performed by the output-producing task
@@ -106,6 +115,8 @@ private:
     void UpdateAecState();
     void ApplyAfeControls();
     void ApplyPendingReset();
+    void DiagReport();
+    void MaybeRefreshWakeNet();
     void OutputRawAudio(const std::vector<int16_t>& data);
     void HandleWakeWordResult(const afe_fetch_result_t* result);
     void HandleVoiceResult(const afe_fetch_result_t* result);
