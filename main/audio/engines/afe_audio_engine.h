@@ -75,7 +75,8 @@ private:
     std::atomic<bool> reset_pending_{false};
     // FRIDAY: wake word acceptance threshold (see Initialize) and diagnostics (see DiagReport in the .cc)
     static constexpr float kFridayWakeThreshold = 0.55f;
-    static constexpr int64_t kWakeRefreshUs = 2LL * 60 * 1000 * 1000;   // restart WakeNet every 2 min idle
+    // restart WakeNet every 30 s idle (6 Dec 23:39: it went stale again and only the 2-min refresh woke it up)
+    static constexpr int64_t kWakeRefreshUs = 30LL * 1000 * 1000;
     int64_t last_wake_refresh_us_ = 0;
     std::atomic<uint32_t> diag_fed_{0};
     std::atomic<uint32_t> diag_fetched_{0};

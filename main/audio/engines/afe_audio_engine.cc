@@ -312,7 +312,7 @@ void AfeAudioEngine::DiagReport() {
 }
 
 // FRIDAY (6 Dec): after a while WakeNet stops accepting "Jarvis" although audio still flows and the mic works
-// (tap-to-talk is fine). Every kWakeRefreshUs of idle listening, restart WakeNet and clear the AFE buffer, then set
+// (tap-to-talk is fine). Every kWakeRefreshUs (30 s) of idle listening, restart WakeNet and clear the AFE buffer, then set
 // our threshold again. Runs in ProcessingTask, which owns the fetch side (like ApplyAfeControls).
 void AfeAudioEngine::MaybeRefreshWakeNet() {
     if (wake_detector_ != WakeDetector::kWakeNet || afe_data_ == nullptr) {

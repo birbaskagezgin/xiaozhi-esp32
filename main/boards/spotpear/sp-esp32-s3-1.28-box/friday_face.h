@@ -56,7 +56,7 @@ public:
 
         mouth_o_ = Blob(root_, 16, 20, kMouth, LV_OPA_TRANSP);
         lv_obj_set_style_border_color(mouth_o_, lv_color_hex(kMouth), 0);
-        lv_obj_set_style_border_width(mouth_o_, 4, 0);
+        lv_obj_set_style_border_width(mouth_o_, 3, 0);
         lv_obj_set_style_border_opa(mouth_o_, LV_OPA_COVER, 0);
         lv_obj_set_pos(mouth_o_, 112, 158);
 
@@ -68,6 +68,14 @@ public:
             lv_label_set_text(zz_[i], i == 0 ? "z" : "Z");
             lv_obj_set_style_text_color(zz_[i], lv_color_hex(kMouth), 0);
             lv_obj_add_flag(zz_[i], LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // thought dots: small to big, going up towards the top right (where her eyes look while thinking)
+        const int dot_x[3] = {166, 179, 191}, dot_y[3] = {94, 77, 58}, dot_size[3] = {8, 11, 14};
+        for (int i = 0; i < 3; i++) {
+            dots_[i] = Blob(root_, dot_size[i], dot_size[i], kMouth, LV_OPA_40);
+            lv_obj_set_pos(dots_[i], dot_x[i], dot_y[i]);
+            lv_obj_add_flag(dots_[i], LV_OBJ_FLAG_HIDDEN);
         }
 
         uint32_t now = lv_tick_get();
@@ -141,6 +149,7 @@ private:
     lv_obj_t* mouth_o_ = nullptr;
     lv_obj_t* mouth_flat_ = nullptr;
     lv_obj_t* zz_[kZzCount] = {nullptr, nullptr, nullptr};
+    lv_obj_t* dots_[3] = {nullptr, nullptr, nullptr};   // thinking: little thought dots, lighting up in turn
     lv_timer_t* timer_ = nullptr;
 
     bool created_ = false;
@@ -254,10 +263,14 @@ private:
                     MouthArc(120, 182, 16, 5, 225, 315);
                     break;
                 case Mood::kSurprised:
+                    lv_obj_set_size(mouth_o_, 16, 20);
+                    lv_obj_set_pos(mouth_o_, 112, 158);
                     Show(mouth_o_, true);
                     break;
                 case Mood::kThinking:
-                    Show(mouth_flat_, true);
+                    // 6 Dec: the flat line + eyes up looked annoyed ("why is she mad?"), the little "o" wasn't cute
+                    // either. Now: a small soft smile a bit to the side + thought dots lighting up in turn.
+                    MouthArc(124, 154, 14, 5, 40, 140);
                     break;
                 default:  // neutral, embarrassed, sleepy: her small soft smile
                     MouthArc(120, 156, 16, 5, 43, 137);
@@ -277,6 +290,9 @@ private:
         }
         for (int i = 0; i < kZzCount; i++) {
             Show(zz_[i], dozing_);
+        }
+        for (lv_obj_t* dot : dots_) {
+            Show(dot, mood_ == Mood::kThinking && !dozing_);
         }
         blinking_ = false;
         blink_level_ = 0;
@@ -322,6 +338,9 @@ private:
         if (EyesClosed()) {
             return;
         }
+        if (mood_ == Mood::kThinking) {
+            PulseDots(now);
+        }
 
         bool redraw = false;
         if (!blinking_ && (int32_t)(now - next_blink_) >= 0) {
@@ -362,6 +381,17 @@ private:
 
         if (redraw) {
             DrawEyes();
+        }
+    }
+
+    // thinking: the dots light up one after another (small -> big), then all fade, every 1.5 s
+    void PulseDots(uint32_t now) {
+        uint32_t step = (now % 1500) / 300;              // 0,1,2 = dots lighting up; 3,4 = all lit, then rest
+        for (int i = 0; i < 3; i++) {
+            lv_opa_t opa = (step <= 3 && (uint32_t)i <= step) ? LV_OPA_COVER : LV_OPA_30;
+            if (lv_obj_get_style_bg_opa(dots_[i], LV_PART_MAIN) != opa) {
+                lv_obj_set_style_bg_opa(dots_[i], opa, 0);
+            }
         }
     }
 
