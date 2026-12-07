@@ -147,9 +147,14 @@ public:
             return;
         }
         DisplayLockGuard lock(this);
+        bool ended = study_active_ && !state.active;
         study_active_ = state.active;
         if (state.active) {
             study_.Apply(state);
+        }
+        if (ended && study_.visible()) {
+            study_.PopOut();                   // shrinks away, then her face is back
+            return;
         }
         RefreshStudy();
     }
