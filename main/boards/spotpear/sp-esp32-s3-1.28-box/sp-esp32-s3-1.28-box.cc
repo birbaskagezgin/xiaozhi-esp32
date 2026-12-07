@@ -27,6 +27,11 @@
 #include "freertos/task.h"
 #include "power_manager.h"
 #include "friday_face.h"
+#include "friday_study.h"
+#include "settings.h"
+#include "system_info.h"
+#include <cJSON.h>
+#include <string>
 
 #define TAG "Spotpear_ESP32_S3_1_28_BOX"
 
@@ -133,6 +138,20 @@ public:
         lv_label_set_text(emoji_label_, "");
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         face_.Create(container_);
+        study_.Create(container_, nullptr);    // 7 Dec: study timer screen, on top of the face while idle
+    }
+
+    // A fresh study state from the server (StudyPoller, every ~15 s).
+    void ApplyStudy(const friday::StudyState& state) {
+        if (!face_.created()) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        study_active_ = state.active;
+        if (state.active) {
+            study_.Apply(state);
+        }
+        RefreshStudy();
     }
 
     virtual bool SetEmotion(const char* emotion) override {
@@ -153,10 +172,19 @@ public:
         bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
         DisplayLockGuard lock(this);
         face_.SetStandby(idle);
+        RefreshStudy();
     }
 
 private:
     friday::FridayFace face_;
+    friday::StudyScreen study_;
+    bool study_active_ = false;
+
+    // The study screen shows while a session runs and she's idle; her face comes back while they talk.
+    void RefreshStudy() {
+        bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        study_.Show(study_active_ && idle);
+    }
 };
 
 
@@ -166,6 +194,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     Button boot_button_;
     Display* display_ = nullptr;
+    std::string last_study_moment_;          // "focus1", "break1", ... (chime when it changes)
     esp_timer_handle_t touchpad_timer_ = nullptr;
     Cst816d* cst816d_ = nullptr;
     PowerSaveTimer* power_save_timer_ = nullptr;
@@ -430,6 +459,81 @@ public:
         // 显示和背光可用后再初始化省电逻辑，避免空指针
         InitializePowerSaveTimer();
         InitializePowerManager();
+
+        // FRIDAY (7 Dec): ask her server for the study timer every 15 s and show it on the study screen
+        xTaskCreate(StudyPollTask, "study_poll", 8192, this, 1, nullptr);
+    }
+
+    static void StudyPollTask(void* arg) {
+        auto* self = static_cast<Spotpear_ESP32_S3_1_28_BOX*>(arg);
+        vTaskDelay(pdMS_TO_TICKS(20000));            // let Wi-Fi and the first OTA check finish
+        while (true) {
+            self->PollStudy();
+            vTaskDelay(pdMS_TO_TICKS(15000));
+        }
+    }
+
+    // GET <server>/xiaozhi/study (the OTA URL with /ota -> /study), paired robot + token, while she's idle.
+    void PollStudy() {
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() != kDeviceStateIdle || display_ == nullptr) {
+            return;                                  // never while she listens or talks
+        }
+        std::string url = Settings("wifi", false).GetString("ota_url");
+        size_t at = url.rfind("/ota");
+        std::string token = Settings("websocket", false).GetString("token");
+        if (url.empty() || at == std::string::npos || token.empty()) {
+            return;
+        }
+        url = url.substr(0, at) + "/study";
+        auto network = GetNetwork();
+        if (network == nullptr) {
+            return;
+        }
+        auto http = network->CreateHttp(0);
+        http->SetTimeout(5000);
+        http->SetHeader("Device-Id", SystemInfo::GetMacAddress());
+        http->SetHeader("Authorization", "Bearer " + token);
+        if (!http->Open("GET", url)) {
+            return;
+        }
+        auto status = http->GetStatusCode();
+        if (!status || *status != 200) {
+            http->Close();
+            return;
+        }
+        std::string body = http->ReadAll();
+        http->Close();
+
+        friday::StudyState state;
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) {
+            return;
+        }
+        state.active = cJSON_IsTrue(cJSON_GetObjectItem(root, "active"));
+        if (state.active) {
+            cJSON* item = cJSON_GetObjectItem(root, "phase");
+            state.phase = cJSON_IsString(item) ? item->valuestring : "focus";
+            item = cJSON_GetObjectItem(root, "subject");
+            state.subject = cJSON_IsString(item) ? item->valuestring : "";
+            item = cJSON_GetObjectItem(root, "round");
+            state.round = cJSON_IsNumber(item) ? item->valueint : 1;
+            item = cJSON_GetObjectItem(root, "rounds");
+            state.rounds = cJSON_IsNumber(item) ? item->valueint : 1;
+            item = cJSON_GetObjectItem(root, "seconds_left");
+            state.seconds_left = cJSON_IsNumber(item) ? item->valueint : 0;
+            item = cJSON_GetObjectItem(root, "phase_seconds");
+            state.phase_seconds = cJSON_IsNumber(item) ? item->valueint : 1;
+        }
+        cJSON_Delete(root);
+
+        // a short chime when a session starts and at every focus/break change
+        std::string moment = state.active ? state.phase + std::to_string(state.round) : "";
+        if (!moment.empty() && moment != last_study_moment_) {
+            app.PlaySound(Lang::Sounds::OGG_POPUP);
+        }
+        last_study_moment_ = moment;
+        static_cast<CustomLcdDisplay*>(display_)->ApplyStudy(state);
     }
 
     ~Spotpear_ESP32_S3_1_28_BOX() {
